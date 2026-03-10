@@ -1,0 +1,345 @@
+# app.py
+import dash
+from dash import dcc, html, dash_table, Input, Output, State
+import dash_bootstrap_components as dbc
+import plotly.express as px
+import plotly.graph_objects as go
+import pandas as pd
+import duckdb
+from datetime import datetime
+
+# ── Data Loading (identical to notebook) ─────────────────────────────────────
+flights_url  = "https://raw.githubusercontent.com/kostis-christodoulou/e628/main/data/nycflights23/flights.csv"
+airlines_url = "https://raw.githubusercontent.com/kostis-christodoulou/e628/main/data/nycflights23/airlines.csv"
+airports_url = "https://raw.githubusercontent.com/kostis-christodoulou/e628/main/data/nycflights23/airports.csv"
+planes_url   = "https://raw.githubusercontent.com/kostis-christodoulou/e628/main/data/nycflights23/planes.csv"
+weather_url  = "https://raw.githubusercontent.com/kostis-christodoulou/e628/main/data/nycflights23/weather.csv"
+
+flights  = pd.read_csv(flights_url)
+airlines = pd.read_csv(airlines_url)
+airports = pd.read_csv(airports_url)
+planes   = pd.read_csv(planes_url)
+weather  = pd.read_csv(weather_url)
+
+# Register with DuckDB (in-memory)
+conn = duckdb.connect()
+conn.register('flights',  flights)
+conn.register('airlines', airlines)
+conn.register('airports', airports)
+conn.register('planes',   planes)
+conn.register('weather',  weather)
+
+# Precompute useful lookups
+carrier_map = dict(zip(airlines['carrier'], airlines['name']))
+origin_list = sorted(flights['origin'].unique())           # ['EWR', 'JFK', 'LGA']
+carrier_list = sorted(flights['carrier'].unique())
+
+# Ensure time_hour is datetime
+flights['time_hour'] = pd.to_datetime(flights['time_hour'])
+
+min_date = flights['time_hour'].dt.date.min()
+max_date = flights['time_hour'].dt.date.max()
+
+# ── Dash App ─────────────────────────────────────────────────────────────────
+app = dash.Dash(__name__, external_stylesheets=[dbc.themes.BOOTSTRAP],
+                meta_tags=[{"name": "viewport", "content": "width=device-width, initial-scale=1"}])
+
+app.title = "NYC Flights 2023 Dashboard"
+
+# Layout
+app.layout = dbc.Container(fluid=True, children=[
+    html.H1("NYC Departures 2023 – Interactive Dashboard", className="text-center my-4"),
+    html.Hr(),
+
+    dbc.Tabs([
+        # ── Tab 1: Overview ──────────────────────────────────────────────────
+        dbc.Tab(label="Overview", children=[
+            dbc.Row([
+                dbc.Col(dbc.Card([
+                    dbc.CardBody([
+                        html.H4("Total Flights", className="card-title"),
+                        html.H2(id="total-flights", className="card-text text-primary")
+                    ])
+                ], className="text-center"), width=3),
+                dbc.Col(dbc.Card([
+                    dbc.CardBody([
+                        html.H4("Unique Carriers", className="card-title"),
+                        html.H2(id="unique-carriers", className="card-text text-success")
+                    ])
+                ], className="text-center"), width=3),
+                dbc.Col(dbc.Card([
+                    dbc.CardBody([
+                        html.H4("Unique Origins", className="card-title"),
+                        html.H2(id="unique-origins", className="card-text text-info")
+                    ])
+                ], className="text-center"), width=3),
+                dbc.Col(dbc.Card([
+                    dbc.CardBody([
+                        html.H4("Date Range", className="card-title"),
+                        html.H5(id="date-range", className="card-text")
+                    ])
+                ], className="text-center"), width=3),
+            ], className="mb-4"),
+
+            dcc.Graph(id="flights-per-month"),
+            dcc.Graph(id="flights-per-carrier"),
+        ]),
+
+        # ── Tab 2: Database Exploration ──────────────────────────────────────
+        dbc.Tab(label="Explore Tables", children=[
+            html.Label("Select Table:"),
+            dcc.Dropdown(
+                id="table-select",
+                options=[
+                    {"label": "Flights", "value": "flights"},
+                    {"label": "Airlines", "value": "airlines"},
+                    {"label": "Airports", "value": "airports"},
+                    {"label": "Planes",   "value": "planes"},
+                    {"label": "Weather",  "value": "weather"}
+                ],
+                value="flights",
+                clearable=False,
+                className="mb-3"
+            ),
+            dash_table.DataTable(
+                id="raw-table",
+                page_size=15,
+                style_table={"overflowX": "auto"},
+                style_cell={"textAlign": "left", "minWidth": "120px"},
+                sort_action="native",
+                filter_action="native"
+            )
+        ]),
+
+        # ── Tab 3: Flight Filtering & Delays ─────────────────────────────────
+        dbc.Tab(label="Delayed Flights Explorer", children=[
+            dbc.Row([
+                dbc.Col([
+                    html.Label("Origin Airport"),
+                    dcc.Dropdown(
+                        id="origin-filter",
+                        options=[{"label": o, "value": o} for o in origin_list],
+                        value="JFK",
+                        multi=False
+                    )
+                ], width=3),
+                dbc.Col([
+                    html.Label("Carrier(s)"),
+                    dcc.Dropdown(
+                        id="carrier-filter",
+                        options=[{"label": f"{c} – {carrier_map.get(c, c)}", "value": c} for c in carrier_list],
+                        value=None,
+                        multi=True,
+                        placeholder="All carriers"
+                    )
+                ], width=5),
+                dbc.Col([
+                    html.Label("Minimum Departure Delay (minutes)"),
+                    dcc.Slider(
+                        id="delay-slider",
+                        min=0,
+                        max=600,
+                        step=15,
+                        value=60,
+                        marks={i: str(i) for i in range(0, 601, 120)},
+                        tooltip={"placement": "bottom"}
+                    )
+                ], width=4),
+            ], className="mb-4"),
+
+            dbc.Row([
+                dbc.Col([
+                    html.Label("Date Range"),
+                    dcc.DatePickerRange(
+                        id="date-picker",
+                        min_date_allowed=min_date,
+                        max_date_allowed=max_date,
+                        initial_visible_month=min_date,
+                        start_date=min_date,
+                        end_date=max_date
+                    )
+                ], width=12),
+            ], className="mb-4"),
+
+            html.H4("Filtered Delayed Flights"),
+            dash_table.DataTable(
+                id="delayed-table",
+                page_size=10,
+                sort_action="native",
+                filter_action="native",
+                export_format="csv",
+                style_data_conditional=[
+                    {'if': {'filter_query': '{dep_delay} > 120'}, 'backgroundColor': '#ffebee'},
+                ]
+            ),
+
+            dcc.Graph(id="delay-scatter"),
+        ]),
+
+        # ── Tab 4: Carrier & Airport Performance ─────────────────────────────
+        dbc.Tab(label="Performance Summary", children=[
+            dcc.Graph(id="avg-delay-bar"),
+            dcc.Graph(id="flights-by-carrier-pie"),
+            dcc.Graph(id="delay-boxplot")
+        ]),
+    ]),
+
+    html.Footer([
+        html.P("Data: nycflights23 (2023 departures from JFK, LGA, EWR) | Built with Dash & Plotly", className="text-center text-muted mt-5")
+    ])
+], className="p-4")
+
+# ── Callbacks ────────────────────────────────────────────────────────────────
+
+# Overview cards & charts
+@app.callback(
+    [Output("total-flights", "children"),
+     Output("unique-carriers", "children"),
+     Output("unique-origins", "children"),
+     Output("date-range", "children"),
+     Output("flights-per-month", "figure"),
+     Output("flights-per-carrier", "figure")],
+    Input("date-picker", "start_date"),     # dummy input to trigger on load
+    Input("date-picker", "end_date")
+)
+def update_overview(start, end):
+    df = flights.copy()
+    if start and end:
+        df = df[(df['time_hour'].dt.date >= pd.to_datetime(start).date()) &
+                (df['time_hour'].dt.date <= pd.to_datetime(end).date())]
+
+    total = len(df)
+    carriers = df['carrier'].nunique()
+    origins = df['origin'].nunique()
+    drange = f"{df['time_hour'].min():%Y-%m-%d} – {df['time_hour'].max():%Y-%m-%d}"
+
+    # Flights per month
+    monthly = df.groupby(df['time_hour'].dt.to_period("M").astype(str)).size().reset_index(name="count")
+    fig_month = px.bar(monthly, x="time_hour", y="count", title="Flights per Month",
+                       labels={"time_hour": "Month", "count": "Departures"})
+
+    # Flights per carrier
+    carrier_counts = df['carrier'].value_counts().reset_index()
+    carrier_counts['name'] = carrier_counts['carrier'].map(carrier_map)
+    fig_carrier = px.bar(carrier_counts, x="count", y="name", orientation="h",
+                         title="Flights by Carrier", labels={"name": "Carrier", "count": "Flights"})
+
+    return total, carriers, origins, drange, fig_month, fig_carrier
+
+
+# Raw table explorer
+@app.callback(
+    Output("raw-table", "data"),
+    Output("raw-table", "columns"),
+    Input("table-select", "value")
+)
+def update_raw_table(table_name):
+    if table_name == "flights":
+        df = flights.head(5000)   # limit for performance
+    elif table_name == "airlines":
+        df = airlines
+    elif table_name == "airports":
+        df = airports
+    elif table_name == "planes":
+        df = planes
+    elif table_name == "weather":
+        df = weather.head(5000)
+    else:
+        df = pd.DataFrame()
+
+    columns = [{"name": i, "id": i} for i in df.columns]
+    data = df.to_dict("records")
+    return data, columns
+
+
+# Delayed flights tab
+@app.callback(
+    [Output("delayed-table", "data"),
+     Output("delayed-table", "columns"),
+     Output("delay-scatter", "figure")],
+    [Input("origin-filter", "value"),
+     Input("carrier-filter", "value"),
+     Input("delay-slider", "value"),
+     Input("date-picker", "start_date"),
+     Input("date-picker", "end_date")]
+)
+def update_delayed(origin, carriers, min_delay, start, end):
+    query = f"""
+    SELECT *
+    FROM flights
+    WHERE origin = '{origin}'
+      AND dep_delay > {min_delay}
+    """
+    if carriers:
+        carrier_list_str = ",".join(f"'{c}'" for c in carriers)
+        query += f" AND carrier IN ({carrier_list_str})"
+
+    df = conn.execute(query).df()
+
+    if start and end:
+        df = df[(df['time_hour'].dt.date >= pd.to_datetime(start).date()) &
+                (df['time_hour'].dt.date <= pd.to_datetime(end).date())]
+
+    df = df.sort_values("dep_delay", ascending=False)
+
+    # Limit display rows
+    display_df = df.head(1000).copy()
+    display_df['carrier_name'] = display_df['carrier'].map(carrier_map)
+
+    cols = [{"name": c, "id": c} for c in ['month','day','dep_time','dep_delay','carrier_name','tailnum','dest','distance']]
+    data = display_df[ [c['id'] for c in cols] ].to_dict("records")
+
+    # Scatter
+    fig = px.scatter(df, x="air_time", y="dep_delay", color="carrier",
+                     hover_data=["tailnum", "dest", "distance"],
+                     title=f"Delayed Flights from {origin} (dep_delay > {min_delay} min)",
+                     labels={"air_time": "Air Time (min)", "dep_delay": "Departure Delay (min)"})
+
+    return data, cols, fig
+
+
+# Performance tab
+@app.callback(
+    [Output("avg-delay-bar", "figure"),
+     Output("flights-by-carrier-pie", "figure"),
+     Output("delay-boxplot", "figure")],
+    [Input("origin-filter", "value"),
+     Input("date-picker", "start_date"),
+     Input("date-picker", "end_date")]
+)
+def update_performance(origin, start, end):
+    query = f"SELECT carrier, dep_delay, arr_delay FROM flights WHERE origin = '{origin}'"
+    df = conn.execute(query).df()
+
+    if start and end:
+        df = df[(flights['time_hour'].dt.date >= pd.to_datetime(start).date()) &
+                (flights['time_hour'].dt.date <= pd.to_datetime(end).date())]
+
+    carrier_stats = df.groupby("carrier").agg(
+        flights=("carrier", "count"),
+        avg_dep_delay=("dep_delay", "mean"),
+        avg_arr_delay=("arr_delay", "mean")
+    ).reset_index()
+    carrier_stats['name'] = carrier_stats['carrier'].map(carrier_map)
+
+    # Bar
+    fig_bar = px.bar(carrier_stats.sort_values("avg_dep_delay", ascending=False),
+                     x="name", y="avg_dep_delay",
+                     title=f"Average Departure Delay by Carrier – {origin}",
+                     labels={"name": "Carrier", "avg_dep_delay": "Avg. Dep. Delay (min)"})
+
+    # Pie
+    fig_pie = px.pie(carrier_stats, values="flights", names="name",
+                     title=f"Flight Share by Carrier – {origin}")
+
+    # Box
+    fig_box = px.box(df, x="carrier", y="dep_delay",
+                     title=f"Departure Delay Distribution by Carrier – {origin}",
+                     labels={"carrier": "Carrier", "dep_delay": "Dep. Delay (min)"})
+
+    return fig_bar, fig_pie, fig_box
+
+
+# Run server
+if __name__ == '__main__':
+    app.run_server(debug=True)
